@@ -2960,18 +2960,25 @@ impl SpreadQuoteAggregator {
             return self.create_net_spread_prices();
         }
 
-        let (vega_multiplier_sum, vega_multiplier_count) = (0..self.leg_ids.len())
-            .filter_map(|i| {
-                let multiplier = if self.vegas[i] == 0.0 {
-                    0.0
-                } else {
-                    self.bid_ask_spreads[i] / self.vegas[i]
-                };
-                (multiplier != 0.0).then_some(multiplier.abs())
-            })
-            .fold((0.0, 0_usize), |(sum, count), multiplier| {
-                (sum + multiplier, count + 1)
-            });
+        let (vega_multiplier_sum, mid_multiplier_sum, vega_multiplier_count) =
+            (0..self.leg_ids.len())
+                .filter_map(|i| {
+                    let multiplier = if self.vegas[i] == 0.0 {
+                        0.0
+                    } else {
+                        self.bid_ask_spreads[i] / self.vegas[i]
+                    };
+                    (multiplier != 0.0).then(|| {
+                        let mid_multiplier = self.mid_prices[i] / self.vegas[i];
+                        (multiplier.abs(), mid_multiplier.abs())
+                    })
+                })
+                .fold(
+                    (0.0, 0.0, 0_usize),
+                    |(sum, mid_sum, count), (multiplier, mid_multiplier)| {
+                        (sum + multiplier, mid_sum + mid_multiplier, count + 1)
+                    },
+                );
 
         if vega_multiplier_count == 0 {
             return self.fallback_vega_pricing();
@@ -2998,16 +3005,30 @@ impl SpreadQuoteAggregator {
         }
 
         // Floating-point error in the sums above must not move an on-grid price by a tick.
-        // Capping the allowance below half a price step keeps the rounded bid at or below the ask.
+        // The error of a leg's `ask - bid` scales with its mid price and is divided by its vega.
+        // An allowance of at most a quarter step keeps float spacing within 1/64 of the step, so
+        // adding it cannot cross the rounded bid and ask. A larger allowance is not applied.
         let gross_price: f64 = self
             .mid_prices
             .iter()
             .zip(self.ratios.iter())
             .map(|(m, r)| (m * (*r as f64)).abs())
             .sum();
+        let gross_vega: f64 = self
+            .vegas
+            .iter()
+            .zip(self.ratios.iter())
+            .map(|(v, r)| (v * (*r as f64)).abs())
+            .sum();
+        let mid_multiplier = mid_multiplier_sum / vega_multiplier_count as f64;
+        let error_scale = gross_price + gross_vega * (vega_multiplier + mid_multiplier);
         let price_step = 10_f64.powi(-i32::from(self.price_precision));
-        let allowance = (VEGA_PRICE_ERROR_ULPS * f64::EPSILON * (gross_price + bid_ask_spread))
-            .min(price_step * 0.25);
+        let allowance = VEGA_PRICE_ERROR_ULPS * f64::EPSILON * error_scale;
+        let allowance = if allowance <= price_step * 0.25 {
+            allowance
+        } else {
+            0.0
+        };
         // Retry without the allowance when it alone moves the price out of range
         let limit_raw = |side, price: f64, allowance: f64| {
             price_limit_raw(side, price + allowance, self.price_precision)
@@ -9851,7 +9872,20 @@ mod tests {
         (1.0, 0.0),
         ("10000000.000000015", "10000000.000000045")
     )]
-    fn test_spread_quote_vega_keeps_on_grid_prices(
+    #[case::never_crossed(
+        9,
+        "0.000000001",
+        [("3000000.000000000", "3000000.000000003"), ("0.000000000", "0.000000000")],
+        (1.0, 1.0),
+        ("3000000.000000001", "3000000.000000002")
+    )]
+    #[case::small_vega(
+        2, "0.01", [("499.95", "500.05"), ("20.00", "20.00")], (0.001, 0.978), ("431.15", "528.85")
+    )]
+    #[case::just_off_grid(
+        2, "0.01", [("0.969", "0.991"), ("0.000", "0.000")], (1.0, 0.0), ("0.96", "1.00")
+    )]
+    fn test_spread_quote_vega_rounds_to_price_grid(
         #[case] precision: u8,
         #[case] tick: &str,
         #[case] prices: [(&str, &str); 2],
