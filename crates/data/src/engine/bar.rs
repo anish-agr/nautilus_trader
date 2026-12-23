@@ -44,6 +44,7 @@ use super::{
     log_error_on_cache_insert, process_engine_bar, request_bar_aggregation_from_params,
     request_params,
     requests::{time_zone_from_params, validate_reference_bar_sources},
+    spread_quote::max_quote_age_ns_from_params,
     switchboard,
     synthetic::synthetic_size,
 };
@@ -820,6 +821,17 @@ impl DataEngine {
             .single_bar_type()
             .expect("native engine receives one bar type");
         let time_zone = time_zone_from_params(cmd.params.as_ref())?;
+        let input_bar_type = bar_type.composite();
+
+        // Check before the aggregator starts, as a failed quote source subscription only logs
+        if input_bar_type.is_internally_aggregated()
+            && matches!(BarInput::from(input_bar_type), BarInput::Quote)
+            && self.quote_routing(&[input_bar_type.instrument_id()], cmd.params.as_ref())?
+                == QuoteRouting::Spread
+        {
+            max_quote_age_ns_from_params(cmd.params.as_ref())?;
+        }
+
         let skip_first_non_full_bar = cmd
             .params
             .as_ref()
@@ -853,7 +865,7 @@ impl DataEngine {
                         &self.cache.borrow(),
                     )? == QuoteRouting::Spread
                 {
-                    self.subscribe_spread_quotes(quotes, false);
+                    self.subscribe_spread_quotes(quotes, false)?;
                 } else {
                     self.retry_source_subscription(source_command);
                 }

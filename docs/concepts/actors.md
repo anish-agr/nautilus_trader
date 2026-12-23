@@ -698,9 +698,11 @@ For non-external data clients, the actor also checks these subscription routes:
 
 - Quote lists must share one route: client, synthetic, or aggregated spread. Spread routing requires
   `aggregate_spread_quotes=true` and a cached spread instrument. Set the optional `max_quote_age_ns`
-  parameter to an unsigned integer to limit the age of each leg quote at build time (inclusive,
-  with later quote timestamps treated as age zero). The first subscription to a shared spread
-  aggregator establishes the limit, which defaults to unlimited.
+  parameter to an unsigned integer to limit the age of each leg quote at build time. The age is the
+  build time minus the quote's `ts_init`, so the limit does not detect quotes that were already old
+  on arrival. The limit is inclusive, and a later `ts_init` counts as age zero. A value that is not an
+  unsigned integer fails the subscription. The first subscription to a shared spread aggregator
+  establishes the limit, which defaults to unlimited.
 - Instrument definitions, books, status, closes, and option Greeks reject any list with multiple IDs
   and a synthetic member.
 

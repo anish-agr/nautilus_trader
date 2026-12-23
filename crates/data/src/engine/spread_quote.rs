@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use anyhow::Context;
+
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
     Instrument, InstrumentAny, InstrumentId, Params, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
@@ -21,10 +23,15 @@ use super::{
 };
 
 impl DataEngine {
-    pub(super) fn subscribe_spread_quotes(&mut self, cmd: &SubscribeQuotes, acquire: bool) {
+    pub(super) fn subscribe_spread_quotes(
+        &mut self,
+        cmd: &SubscribeQuotes,
+        acquire: bool,
+    ) -> anyhow::Result<()> {
         let instrument_id = cmd
             .single_instrument_id()
             .expect("spread quote routing has one instrument per member");
+        let max_quote_age_ns = max_quote_age_ns_from_params(cmd.params.as_ref())?;
 
         if let Some(state) = self.spread_quote_states.get_mut(&instrument_id) {
             state.owners += usize::from(acquire);
@@ -33,28 +40,28 @@ impl DataEngine {
                 self.retry_source_subscription(source);
             }
 
-            return;
+            return Ok(());
         }
 
         let Some(instrument) = self.cache.borrow().instrument(&instrument_id).cloned() else {
             log::error!(
                 "Cannot create spread quote aggregator: no instrument found for {instrument_id}",
             );
-            return;
+            return Ok(());
         };
 
         let Some(legs) = spread_instrument_legs(&instrument) else {
             log::error!(
                 "Cannot create spread quote aggregator: invalid spread legs for {instrument_id}",
             );
-            return;
+            return Ok(());
         };
 
         if legs.len() <= 1 {
             log::error!(
                 "Cannot create spread quote aggregator: spread instrument {instrument_id} should have more than one leg",
             );
-            return;
+            return Ok(());
         }
 
         let cache = Rc::clone(&self.cache);
@@ -105,11 +112,7 @@ impl DataEngine {
             None,
             None,
         );
-        aggregator.set_max_quote_age_ns(
-            cmd.params
-                .as_ref()
-                .and_then(|params| params.get_u64("max_quote_age_ns")),
-        );
+        aggregator.set_max_quote_age_ns(max_quote_age_ns);
         let aggregator = Rc::new(RefCell::new(aggregator));
 
         let mut handlers = Vec::with_capacity(legs.len());
@@ -155,6 +158,8 @@ impl DataEngine {
         for source_command in source_commands {
             self.execute(DataCommand::Subscribe(source_command));
         }
+
+        Ok(())
     }
 
     pub(super) fn unsubscribe_spread_quotes(&mut self, cmd: &UnsubscribeQuotes) {
@@ -201,6 +206,17 @@ impl DataEngine {
 
         Some(state.sources)
     }
+}
+
+pub(super) fn max_quote_age_ns_from_params(params: Option<&Params>) -> anyhow::Result<Option<u64>> {
+    params
+        .and_then(|params| params.get("max_quote_age_ns"))
+        .map(|value| {
+            value.as_u64().context(
+                "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds",
+            )
+        })
+        .transpose()
 }
 
 fn spread_quote_update_interval_seconds(params: Option<&Params>) -> Option<u64> {

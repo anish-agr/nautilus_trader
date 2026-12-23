@@ -8912,15 +8912,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::at_limit(Some(500), 1_000, 1_500, true)]
-    #[case::past_limit(Some(500), 1_000, 1_501, false)]
-    #[case::zero_matching(Some(0), 1_000, 1_000, true)]
-    #[case::zero_past(Some(0), 1_000, 1_001, false)]
-    #[case::zero_future(Some(0), 1_001, 1_000, true)]
-    #[case::unlimited_future(None, 1_001, 1_000, true)]
+    #[case::at_limit(Some(500), 1_000, 1_000, 1_500, true)]
+    #[case::past_limit(Some(500), 1_000, 1_000, 1_501, false)]
+    #[case::zero_matching(Some(0), 1_000, 1_000, 1_000, true)]
+    #[case::zero_past(Some(0), 1_000, 1_000, 1_001, false)]
+    #[case::zero_future(Some(0), 1_001, 1_001, 1_000, true)]
+    #[case::unlimited_future(None, 1_001, 1_001, 1_000, true)]
+    #[case::old_event_recent_init(Some(500), 1, 1_000, 1_500, true)]
+    #[case::recent_event_old_init(Some(500), 1_500, 1_000, 1_501, false)]
     fn test_spread_quote_max_age_boundaries(
         #[case] max_age: Option<u64>,
-        #[case] ts_a: u64,
+        #[case] ts_event_a: u64,
+        #[case] ts_init_a: u64,
         #[case] ts_b: u64,
         #[case] eligible: bool,
     ) {
@@ -8956,8 +8959,8 @@ mod tests {
             Price::from("10.20"),
             Quantity::from(8),
             Quantity::from(11),
-            ts_a.into(),
-            ts_a.into(),
+            ts_event_a.into(),
+            ts_init_a.into(),
         ));
         agg.handle_quote_tick(QuoteTick::new(
             leg_b,

@@ -287,6 +287,144 @@ fn test_subscribe_spread_quotes_max_quote_age(
 }
 
 #[rstest]
+#[case::float(json!(5e8))]
+#[case::string(json!("500"))]
+#[case::negative(json!(-1))]
+#[case::boolean(json!(true))]
+#[case::null(json!(null))]
+fn test_subscribe_rejects_invalid_max_quote_age(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    #[case] max_quote_age: serde_json::Value,
+    #[values(false, true)] shared: bool,
+    #[values(
+        None,
+        Some("1-MINUTE-BID-INTERNAL"),
+        Some("5-MINUTE-BID-INTERNAL@1-MINUTE-INTERNAL")
+    )]
+    bar_spec: Option<&str>,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let venue = spread_id.venue;
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+
+    let params = |max_quote_age: serde_json::Value| {
+        serde_json::from_value(json!({
+            "aggregate_spread_quotes": true,
+            "max_quote_age_ns": max_quote_age,
+        }))
+        .unwrap()
+    };
+    let subscribe_quotes = |max_quote_age| {
+        SubscribeCommand::Quotes(SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params(max_quote_age)),
+        ))
+    };
+
+    if shared {
+        data_engine
+            .execute_subscribe(subscribe_quotes(json!(500)))
+            .unwrap();
+    }
+    let timer_names = |data_engine: &DataEngine| -> Vec<String> {
+        let clock = data_engine.clock().borrow();
+        clock.timer_names().into_iter().map(String::from).collect()
+    };
+    let commands_before = recorder.borrow().len();
+    let timers_before = timer_names(&data_engine);
+
+    let invalid = if let Some(bar_spec) = bar_spec {
+        SubscribeCommand::Bars(SubscribeBars::new(
+            BarType::from(format!("{spread_id}-{bar_spec}").as_str()),
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params(max_quote_age)),
+        ))
+    } else {
+        subscribe_quotes(max_quote_age)
+    };
+    let error = data_engine.execute_subscribe(invalid).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+    );
+    assert_eq!(recorder.borrow().len(), commands_before);
+    assert_eq!(timer_names(&data_engine), timers_before);
+}
+
+#[rstest]
+#[case::trades("1-MINUTE-LAST-INTERNAL")]
+#[case::external_bars("5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL")]
+fn test_subscribe_spread_bars_without_aggregated_quotes_ignores_max_quote_age(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bar_spec: &str,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+    let params = serde_json::from_value(json!({
+        "aggregate_spread_quotes": true,
+        "max_quote_age_ns": 5e8,
+    }))
+    .unwrap();
+
+    data_engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            BarType::from(format!("{spread_id}-{bar_spec}").as_str()),
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )))
+        .unwrap();
+
+    assert_eq!(recorder.borrow().len(), 1);
+}
+
+#[rstest]
 fn test_subscribe_spread_quotes_without_exchange_endpoint_publishes_spread_quote(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,

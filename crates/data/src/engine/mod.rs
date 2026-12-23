@@ -1594,7 +1594,7 @@ impl DataEngine {
             QuoteRouting::Spread => {
                 for id in &cmd.instrument_ids {
                     let member = cmd.with_instrument_ids(*id);
-                    self.subscribe_spread_quotes(&member, true);
+                    self.subscribe_spread_quotes(&member, true)?;
                 }
 
                 Ok(true)
