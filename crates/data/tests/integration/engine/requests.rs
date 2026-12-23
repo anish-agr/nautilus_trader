@@ -620,6 +620,12 @@ fn test_request_scoped_time_bar_origin_offset_override(
 #[case::day_negative("DAY", -3_600_000_000_000, "2026-11-01T03:00:00Z", "2026-11-02T04:00:00Z")]
 #[case::week_negative("WEEK", -3_600_000_000_000, "2026-10-26T03:00:00Z", "2026-11-02T04:00:00Z")]
 #[case::month_negative("MONTH", -3_600_000_000_000, "2026-11-01T03:00:00Z", "2026-12-01T04:00:00Z")]
+#[case::month_negative_days(
+    "MONTH",
+    -432_000_000_000_000,
+    "2026-02-24T05:00:00Z",
+    "2026-03-27T04:00:00Z"
+)]
 #[case::year_negative("YEAR", -3_600_000_000_000, "2026-01-01T04:00:00Z", "2027-01-01T04:00:00Z")]
 fn test_request_scoped_calendar_bar_origin_offset(
     audusd_sim: CurrencyPair,

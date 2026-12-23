@@ -510,7 +510,8 @@ An explicit zero removes a configured offset. When no offset is configured, omit
 parameter and passing zero are equivalent. Subscriptions and historical requests with
 `"update_subscriptions": True` that share an aggregator must resolve to the same exact offset.
 An offset of one full bar interval conflicts with zero. Independent historical request
-aggregators can use different offsets.
+aggregators can use different offsets. The cache keeps one series per bar type, so bars built with
+different offsets for the same type interleave there.
 
 #### Calendar boundaries
 
@@ -519,6 +520,8 @@ Origin offsets apply to nominal local boundaries before DST resolution:
 - **DST gaps**: A boundary in a gap shifts forward by the gap.
 - **Repeated boundaries**: A repeated boundary uses its first occurrence.
 - **Month-end clamping**: Only the affected boundary is clamped. Later months keep the nominal origin.
+- **Negative month offsets**: The offset counts back from the start of each month. An offset of
+  -2 days opens the March bar on February 27, or February 28 in a leap year.
 
 Build delay adds elapsed microseconds after each resolved boundary. Bar timestamps stay UTC UNIX nanoseconds,
 and periods shorter than a day keep UTC alignment. These calendar boundaries do not include exchange sessions,
