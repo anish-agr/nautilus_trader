@@ -33,14 +33,16 @@ A negative ratio reverses those execution sides.
 Net leg prices use exact fixed-point arithmetic, preserving precision when large opposing leg
 contributions cancel. The spread bid rounds down and the ask rounds up, including for negative
 spread prices. Aggregation uses the spread price precision when no tick-scheme rounder is supplied.
-A fixed tick rounder requires a tick representable at the spread price precision. Vega-weighted
-prices follow the tick-scheme float boundary convention: the nearest floating-point value to an
-exact grid price counts as on-grid. Values immediately above or below it round outward to the
-next eligible tick. If the rounded vega bid and ask are equal, the aggregator keeps the bid at
-the locked price and moves the ask up one tick. Missing vega information or non-finite calculated
-prices use net leg pricing during the vega pricing timeout. Aggregation suppresses quotes with finite
-prices that cannot be represented, and logs a new construction failure when its reason changes and
-once when construction recovers.
+A fixed tick rounder requires a tick representable at the spread price precision.
+
+Vega-weighted prices round outward to the next eligible tick. A calculated price that differs from
+a price at the spread price precision only by floating-point error counts as that price. If the
+rounded vega bid and ask are equal, the aggregator keeps the bid at the locked price and moves the
+ask up one tick. Missing vega information or non-finite calculated prices use net leg pricing during
+the vega pricing timeout.
+
+Aggregation suppresses a quote if a finite price cannot be represented or a leg size is undefined.
+It logs a warning when the failure reason changes and a message once when construction recovers.
 
 The executable spread size on each side is the smallest available leg size on its execution side
 divided by the absolute leg ratio. The aggregator rounds that quantity down to the spread's size
