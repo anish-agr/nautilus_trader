@@ -9052,6 +9052,71 @@ fn test_actor_quote_lists_validate_cached_spread_routes(
 }
 
 #[rstest]
+fn test_actor_rejects_invalid_max_quote_age_before_retaining_subscription(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let spread = futures_spread_es();
+    let spread_id = spread.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::FuturesSpread(spread))
+        .unwrap();
+    let mut actor = DataActorCore::new(DataActorConfig::default());
+    actor.register(trader_id, clock, cache).unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let params = |max_quote_age: serde_json::Value| -> Params {
+        serde_json::from_value(serde_json::json!({
+            "aggregate_spread_quotes": true,
+            "max_quote_age_ns": max_quote_age,
+        }))
+        .unwrap()
+    };
+
+    let error = actor
+        .subscribe_quotes(
+            TypedHandler::from(|_: &QuoteTick| {}),
+            spread_id,
+            None,
+            Some(params(serde_json::json!(5e8))),
+        )
+        .unwrap_err();
+    let handlers = msgbus::exact_subscriber_count_quotes(get_quotes_topic(spread_id));
+    actor.unsubscribe_quotes(spread_id, None, None).unwrap();
+    let commands_after_rejection = saver.get_messages().len();
+    actor
+        .subscribe_quotes(
+            TypedHandler::from(|_: &QuoteTick| {}),
+            spread_id,
+            None,
+            Some(params(serde_json::json!(500))),
+        )
+        .unwrap();
+
+    assert_eq!(
+        error.to_string(),
+        "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+    );
+    assert_eq!(handlers, 0);
+    assert_eq!(commands_after_rejection, 0);
+    let commands = saver.get_messages();
+    let [DataCommand::Subscribe(SubscribeCommand::Quotes(acquired))] = commands.as_slice() else {
+        panic!("expected one quote acquisition: {commands:?}");
+    };
+    assert_eq!(acquired.instrument_ids, [spread_id]);
+    assert_eq!(acquired.params, Some(params(serde_json::json!(500))));
+    assert_eq!(
+        msgbus::exact_subscriber_count_quotes(get_quotes_topic(spread_id)),
+        1
+    );
+}
+
+#[rstest]
 fn test_request_envelopes_preserve_handler_and_allow_completion_chaining(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,

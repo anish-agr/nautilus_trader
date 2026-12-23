@@ -77,7 +77,7 @@ use crate::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
             DataCommand, DataResponse, DataResponseEnvelope, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds,
+            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds, QuoteRouting,
             QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot,
             RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
             RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
@@ -92,7 +92,7 @@ use crate::{
             UnsubscribeInstruments, UnsubscribeMarkPrices, UnsubscribeOptionChain,
             UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
             ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
-            is_parent_subscription, quote_routing,
+            is_parent_subscription, max_quote_age_ns_from_params, quote_routing,
         },
         system::{QueueStateChanged, ShutdownSystem, SocketStateChanged},
     },
@@ -1745,6 +1745,7 @@ pub trait DataActor {
     /// - The identifier collection is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
+    /// - The route is spread and `max_quote_age_ns` is not an unsigned integer.
     fn subscribe_quotes(
         &mut self,
         instrument_ids: impl IntoInstrumentIds,
@@ -5002,6 +5003,7 @@ impl DataActorCore {
     /// - The list is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
+    /// - The route is spread and `max_quote_age_ns` is not an unsigned integer.
     pub fn subscribe_quotes(
         &mut self,
         handler: TypedHandler<QuoteTick>,
@@ -5012,12 +5014,17 @@ impl DataActorCore {
         self.check_registered();
         let instrument_ids = instrument_ids.into_instrument_ids()?;
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params.as_ref(),
             &self.cache_ref(),
         )?;
+
+        if routing == QuoteRouting::Spread {
+            max_quote_age_ns_from_params(params.as_ref())?;
+        }
+
         let first_venue = instrument_ids[0].venue;
         let venue = instrument_ids
             .iter()

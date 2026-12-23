@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use anyhow::Context;
+use nautilus_common::messages::data::max_quote_age_ns_from_params;
 
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
@@ -206,17 +206,6 @@ impl DataEngine {
 
         Some(state.sources)
     }
-}
-
-pub(super) fn max_quote_age_ns_from_params(params: Option<&Params>) -> anyhow::Result<Option<u64>> {
-    params
-        .and_then(|params| params.get("max_quote_age_ns"))
-        .map(|value| {
-            value.as_u64().context(
-                "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds",
-            )
-        })
-        .transpose()
 }
 
 fn spread_quote_update_interval_seconds(params: Option<&Params>) -> Option<u64> {

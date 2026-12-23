@@ -42,8 +42,9 @@ use nautilus_common::{
     enums::ComponentState,
     messages::{
         data::{
-            DataResponseEnvelope, ensure_routable_bar_types, ensure_routable_instrument_ids,
-            ensure_subscription_routes, quote_routing,
+            DataResponseEnvelope, QuoteRouting, ensure_routable_bar_types,
+            ensure_routable_instrument_ids, ensure_subscription_routes,
+            max_quote_age_ns_from_params, quote_routing,
         },
         system::{QueueStateChanged, SocketStateChanged},
     },
@@ -2562,13 +2563,18 @@ impl PyStrategy {
             }
         })?;
 
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params_map.as_ref(),
             &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
+
+        if routing == QuoteRouting::Spread {
+            max_quote_age_ns_from_params(params_map.as_ref()).map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_quotes(
             &mut *self.inner_mut()?,
             instrument_ids,
@@ -4115,7 +4121,10 @@ mod tests {
             AccountId, ClientId, ClientOrderId, ComponentId, InstrumentId, OptionSeriesId,
             OrderListId, PositionId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
         },
-        instruments::{CurrencyPair, InstrumentAny, stubs::audusd_sim},
+        instruments::{
+            CurrencyPair, InstrumentAny,
+            stubs::{audusd_sim, futures_spread_es},
+        },
         orderbook::OrderBook,
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
@@ -4916,6 +4925,48 @@ class IndicatorEventStrategy:
                 .call_method(unsubscribe.as_str(), (&ids,), Some(&kwargs))
                 .unwrap();
             assert_eq!(saver.get_messages().len(), if external { 2 } else { 0 });
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_python_subscribe_quotes_rejects_invalid_max_quote_age() {
+        Python::initialize();
+        Python::attach(|py| {
+            let spread = futures_spread_es();
+            let spread_id = spread.id;
+            let (_instance, strategy) = create_registered_tracking_strategy(py);
+            DataActorNative::cache_rc(&*strategy.inner().unwrap())
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesSpread(spread))
+                .unwrap();
+            let actor = Py::new(py, strategy).unwrap();
+            set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+            let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let kwargs = PyDict::new(py);
+            let params = PyDict::new(py);
+            params.set_item("aggregate_spread_quotes", true).unwrap();
+            params.set_item("max_quote_age_ns", 5e8).unwrap();
+            kwargs.set_item("params", params).unwrap();
+
+            let error = actor
+                .bind(py)
+                .call_method("subscribe_quotes", (spread_id,), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(
+                error.value(py).to_string(),
+                "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+            );
+            actor
+                .bind(py)
+                .call_method("unsubscribe_quotes", (spread_id,), None)
+                .unwrap();
+            assert!(saver.get_messages().is_empty());
         });
     }
 

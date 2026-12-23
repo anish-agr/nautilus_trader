@@ -16,6 +16,7 @@
 use std::hash::Hash;
 
 use ahash::AHashSet;
+use anyhow::Context;
 use nautilus_core::Params;
 use nautilus_model::{
     data::BarType,
@@ -205,6 +206,24 @@ pub fn quote_routing(
         "quote identifier lists cannot mix client, synthetic, and spread routes"
     );
     Ok(routing)
+}
+
+/// Returns the `max_quote_age_ns` leg quote age limit for aggregated spread quotes.
+///
+/// Returns `None` if the parameter is absent.
+///
+/// # Errors
+///
+/// Returns an error if the parameter is present and is not an unsigned 64-bit integer.
+pub fn max_quote_age_ns_from_params(params: Option<&Params>) -> anyhow::Result<Option<u64>> {
+    params
+        .and_then(|params| params.get("max_quote_age_ns"))
+        .map(|value| {
+            value.as_u64().context(
+                "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds",
+            )
+        })
+        .transpose()
 }
 
 pub(super) fn single_instrument_id(

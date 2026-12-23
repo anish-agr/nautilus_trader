@@ -299,12 +299,7 @@ fn test_subscribe_rejects_invalid_max_quote_age(
     client_id: ClientId,
     #[case] max_quote_age: serde_json::Value,
     #[values(false, true)] shared: bool,
-    #[values(
-        None,
-        Some("1-MINUTE-BID-INTERNAL"),
-        Some("5-MINUTE-BID-INTERNAL@1-MINUTE-INTERNAL")
-    )]
-    bar_spec: Option<&str>,
+    #[values(None, Some("1-MINUTE-BID-INTERNAL"))] bar_spec: Option<&str>,
 ) {
     let mut data_engine = data_engine.borrow_mut();
     let spread = generic_futures_spread();
@@ -375,11 +370,31 @@ fn test_subscribe_rejects_invalid_max_quote_age(
     );
     assert_eq!(recorder.borrow().len(), commands_before);
     assert_eq!(timer_names(&data_engine), timers_before);
+
+    if shared && bar_spec.is_none() {
+        data_engine
+            .execute_unsubscribe(&UnsubscribeCommand::Quotes(UnsubscribeQuotes::new(
+                spread_id,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                Some(params(json!(500))),
+            )))
+            .unwrap();
+
+        assert!(timer_names(&data_engine).is_empty());
+    }
 }
 
 #[rstest]
-#[case::trades("1-MINUTE-LAST-INTERNAL")]
-#[case::external_bars("5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL")]
+#[case::trades("1-MINUTE-LAST-INTERNAL", Some("TRADES"))]
+#[case::external_bars(
+    "5-MINUTE-BID-INTERNAL@1-MINUTE-EXTERNAL",
+    Some("1-MINUTE-BID-EXTERNAL")
+)]
+#[case::internal_bars("5-MINUTE-BID-INTERNAL@1-MINUTE-INTERNAL", None)]
 fn test_subscribe_spread_bars_without_aggregated_quotes_ignores_max_quote_age(
     data_engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<VirtualClock>>,
@@ -387,6 +402,7 @@ fn test_subscribe_spread_bars_without_aggregated_quotes_ignores_max_quote_age(
     client_id: ClientId,
     venue: Venue,
     #[case] bar_spec: &str,
+    #[case] expected_source: Option<&str>,
 ) {
     let mut data_engine = data_engine.borrow_mut();
     let recorder = Rc::new(RefCell::new(Vec::new()));
@@ -421,7 +437,24 @@ fn test_subscribe_spread_bars_without_aggregated_quotes_ignores_max_quote_age(
         )))
         .unwrap();
 
-    assert_eq!(recorder.borrow().len(), 1);
+    let sources: Vec<String> = recorder
+        .borrow()
+        .iter()
+        .map(|command| match command {
+            DataCommand::Subscribe(SubscribeCommand::Trades(trades)) => {
+                format!("{}-TRADES", trades.single_instrument_id().unwrap())
+            }
+            DataCommand::Subscribe(SubscribeCommand::Bars(bars)) => {
+                bars.single_bar_type().unwrap().to_string()
+            }
+            command => panic!("unexpected command: {command:?}"),
+        })
+        .collect();
+    let expected_sources: Vec<String> = expected_source
+        .map(|source| format!("{spread_id}-{source}"))
+        .into_iter()
+        .collect();
+    assert_eq!(sources, expected_sources);
 }
 
 #[rstest]

@@ -78,8 +78,9 @@ use crate::{
     logging::{CMD, RECV},
     messages::{
         data::{
-            DataResponseEnvelope, IntoBarTypes, IntoInstrumentIds, ensure_routable_bar_types,
-            ensure_routable_instrument_ids, ensure_subscription_routes, quote_routing,
+            DataResponseEnvelope, IntoBarTypes, IntoInstrumentIds, QuoteRouting,
+            ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
+            max_quote_age_ns_from_params, quote_routing,
         },
         execution::TradingCommand,
         system::{QueueStateChanged, SocketStateChanged},
@@ -1733,13 +1734,18 @@ impl PyDataActor {
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())
             .map_err(to_pyvalue_err)?;
         let params = dict_to_params(py, params)?;
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params.as_ref(),
             &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
+
+        if routing == QuoteRouting::Spread {
+            max_quote_age_ns_from_params(params.as_ref()).map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_quotes(&mut *self.inner_mut()?, instrument_ids, client_id, params);
         Ok(())
     }
@@ -3514,7 +3520,7 @@ mod tests {
         },
         instruments::{
             CurrencyPair, InstrumentAny,
-            stubs::{audusd_sim, gbpusd_sim},
+            stubs::{audusd_sim, futures_spread_es, gbpusd_sim},
         },
         orderbook::OrderBook,
         orders::{Order, OrderList, builder::OrderTestBuilder},
@@ -3868,6 +3874,50 @@ mod tests {
                 .call_method(unsubscribe.as_str(), (&ids,), Some(&kwargs))
                 .unwrap();
             assert_eq!(saver.get_messages().len(), if external { 2 } else { 0 });
+        });
+    }
+
+    #[rstest]
+    fn test_python_subscribe_quotes_rejects_invalid_max_quote_age(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let spread = futures_spread_es();
+            let spread_id = spread.id;
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesSpread(spread))
+                .unwrap();
+            let actor = Py::new(py, create_registered_actor(clock, cache, trader_id)).unwrap();
+            let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let kwargs = PyDict::new(py);
+            let params = PyDict::new(py);
+            params.set_item("aggregate_spread_quotes", true).unwrap();
+            params.set_item("max_quote_age_ns", 5e8).unwrap();
+            kwargs.set_item("params", params).unwrap();
+
+            let error = actor
+                .bind(py)
+                .call_method("subscribe_quotes", (spread_id,), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(
+                error.value(py).to_string(),
+                "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+            );
+            actor
+                .bind(py)
+                .call_method("unsubscribe_quotes", (spread_id,), None)
+                .unwrap();
+            assert!(saver.get_messages().is_empty());
         });
     }
 

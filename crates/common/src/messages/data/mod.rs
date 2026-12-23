@@ -46,7 +46,8 @@ pub const PARAMS_IS_PARENT: &str = "is_parent";
 // Re-exports
 pub use identifiers::{
     IdentifierCountError, IntoBarTypes, IntoInstrumentIds, QuoteRouting, ensure_routable_bar_types,
-    ensure_routable_instrument_ids, ensure_subscription_routes, quote_routing,
+    ensure_routable_instrument_ids, ensure_subscription_routes, max_quote_age_ns_from_params,
+    quote_routing,
 };
 pub use request::{
     RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot, RequestCustomData,
