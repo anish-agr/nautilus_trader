@@ -799,12 +799,12 @@ array or any per-order results, each order is rejected with Kraken's error.
 
 Kraken's later executions frames for an order can omit its symbol and `cl_ord_id`. The adapter
 binds the venue order ID from the REST or WebSocket acknowledgment, from a frame that echoes
-the `cl_ord_id` of a pending submission, or when `query_order` or startup mass status recovers
-an open order. Once the adapter identifies an order by its venue order ID, later frames use that
-ID through close, regardless of their `cl_ord_id` or account order volume.
+the `cl_ord_id` of a pending submission, or when `query_order`, startup mass status, or status
+report recovery matches an open order. Once the adapter identifies an order by its venue order
+ID, later frames use that ID through close, regardless of their `cl_ord_id` or account order volume.
 
 An echo shared by multiple pending submissions defers those executions until an acknowledgment,
-`query_order`, or startup mass status identifies the venue order. If the first open-orders snapshot
+`query_order`, startup mass status, or status report recovery identifies the venue order. If the first open-orders snapshot
 cannot distinguish restored submissions, later executions report by venue order ID for reconciliation. Kraken requires a
 `cl_ord_id` to be unique only among open orders, so another venue order can reuse the ID of an order
 that has closed or was rejected. Frames from orders submitted elsewhere report under their own venue

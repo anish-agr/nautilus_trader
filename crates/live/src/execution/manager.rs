@@ -125,10 +125,10 @@ use super::{
         create_reconciliation_canceled, create_reconciliation_command_rejections,
         create_reconciliation_filled_update, distinct_position_reports, fill_report_key,
         has_active_inferred_fill, is_exact_order_match, order_fill_key,
-        order_report_has_missing_fills, position_avg_px, position_crosses_zero,
-        position_qty_aggregates, report_client, resolve_incremental_fill_commission,
-        resolve_inferred_fill_commission, responsible_client_ids, should_project_fill,
-        sort_reconciliation_events, weighted_entry_px,
+        order_report_has_missing_fills, order_report_needs_targeted_fills, position_avg_px,
+        position_crosses_zero, position_qty_aggregates, report_client,
+        resolve_incremental_fill_commission, resolve_inferred_fill_commission,
+        responsible_client_ids, should_project_fill, sort_reconciliation_events, weighted_entry_px,
     },
     submission::{SubmissionRecoveryExhausted, SubmissionRecoveryPolicy, SubmissionRecoverySource},
 };
@@ -2781,9 +2781,11 @@ impl ExecutionManager {
 
             let commission_client = report_client(clients, sourced.client_id);
 
-            if order_report_has_missing_fills(
+            if order_report_needs_targeted_fills(
                 &report,
                 order.filled_qty(),
+                order.venue_order_id().is_none()
+                    && self.config.max_single_order_queries_per_cycle > 0,
                 commission_client.is_some_and(ExecutionClient::requires_authoritative_fills),
             ) {
                 let responsible_clients = IndexSet::from([sourced.client_id]);
@@ -8722,6 +8724,107 @@ pub(crate) mod tests {
 
         assert!(result.targeted_queries.is_empty());
         assert!(!manager.order_lookback_warnings.contains(&client_order_id));
+    }
+
+    #[rstest]
+    fn test_unindexed_filled_report_reconciles_directly_when_targeted_query_limit_is_zero() {
+        let client_order_id = ClientOrderId::from("O-UNINDEXED-ZERO-CAP");
+        let venue_order_id = VenueOrderId::from("V-UNINDEXED-ZERO-CAP");
+        let client_id = ClientId::from("STUB");
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.0"))
+            .price(Price::from("2000.00"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(
+                &order,
+                AccountId::from("TEST-001"),
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client_id), false)
+            .unwrap();
+
+        let check = OpenOrderReportCheck {
+            command: GenerateOrderStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(1),
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            filtered_orders: vec![order],
+            client_coverage: IndexMap::from([(
+                client_order_id,
+                ReportClientCoverage::Resolved(IndexSet::from([client_id])),
+            )]),
+        };
+
+        let mut manager = ExecutionManager::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache,
+            ExecutionManagerConfig {
+                open_check_open_only: false,
+                open_check_threshold_ns: DurationNanos::default(),
+                max_single_order_queries_per_cycle: 0,
+                ..Default::default()
+            },
+        )
+        .expect("valid config");
+
+        let report = OrderStatusReport::new(
+            AccountId::from("TEST-001"),
+            instrument_id,
+            Some(client_order_id),
+            venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Filled,
+            Quantity::from("10.0"),
+            Quantity::from("10.0"),
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+            None,
+        )
+        .with_price(Price::from("2000.00"))
+        .with_avg_px(Decimal::from(2000));
+
+        let client =
+            CommissionStubClient::new(CommissionOutcome::Value(Money::new(1.0, Currency::USDT())));
+        let result = manager.reconcile_open_order_reports(
+            &check,
+            vec![SourcedOrderStatusReport { client_id, report }],
+            &IndexSet::from([client_id]),
+            &IndexSet::new(),
+            &[&client],
+        );
+
+        assert!(result.targeted_queries.is_empty());
+        assert!(
+            result
+                .events
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::Filled(_))),
+            "expected direct reconciliation fill event when targeted query limit is zero, was {:?}",
+            result.events,
+        );
     }
 
     #[rstest]

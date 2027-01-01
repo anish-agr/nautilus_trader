@@ -483,6 +483,7 @@ impl OrderRequestState {
                 );
             }
             (PendingOperation::Amend, true) => {
+                drop(requests);
                 self.emit_order_updated(&pending, response, ts_event_ns);
             }
             (PendingOperation::Amend, false) => {
@@ -761,13 +762,6 @@ impl OrderRequestState {
             return;
         };
 
-        let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
-            log::warn!(
-                "Kraken WS amend_order response for untracked order client_order_id={client_order_id}",
-            );
-            return;
-        };
-
         // An invalid ID is not an absent one: the outcome is ambiguous, so the pending ID must not
         // vouch for it and the executions feed or reconciliation acknowledges the amend.
         let Ok(venue_order_id) = response
@@ -790,39 +784,49 @@ impl OrderRequestState {
         let venue_order_id =
             venue_order_id.or_else(|| pending.venue_order_ids.first().copied().flatten());
 
-        let quantity = pending.new_quantity.unwrap_or(identity.quantity);
+        self.dispatch_state.with_deferred_spot_executions(|_| {
+            let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
+                log::warn!(
+                    "Kraken WS amend_order response for untracked order client_order_id={client_order_id}",
+                );
+                return;
+            };
 
-        if pending.new_quantity.is_some() {
-            self.dispatch_state
-                .update_identity_quantity(&client_order_id, quantity);
-        }
+            let quantity = pending.new_quantity.unwrap_or(identity.quantity);
 
-        self.dispatch_state.record_sent_prices(
-            client_order_id,
-            pending.new_price,
-            pending.new_trigger_price,
-        );
+            if pending.new_quantity.is_some() {
+                self.dispatch_state
+                    .update_identity_quantity(&client_order_id, quantity);
+            }
 
-        let event = OrderUpdated::new(
-            self.trader_id,
-            identity.strategy_id,
-            identity.instrument_id,
-            client_order_id,
-            quantity,
-            UUID4::new(),
-            ts_event_ns.into(),
-            ts_event_ns.into(),
-            false,
-            venue_order_id,
-            Some(self.account_id),
-            pending.new_price,
-            pending.new_trigger_price,
-            None,
-            false,
-            pending.command_id,
-        );
+            self.dispatch_state.insert_accepted(client_order_id);
+            self.dispatch_state.record_stream_terms(
+                client_order_id,
+                pending.new_price,
+                pending.new_trigger_price,
+            );
 
-        self.emitter.send_order_event(OrderEventAny::Updated(event));
+            let event = OrderUpdated::new(
+                self.trader_id,
+                identity.strategy_id,
+                identity.instrument_id,
+                client_order_id,
+                quantity,
+                UUID4::new(),
+                ts_event_ns.into(),
+                ts_event_ns.into(),
+                false,
+                venue_order_id,
+                Some(self.account_id),
+                pending.new_price,
+                pending.new_trigger_price,
+                None,
+                false,
+                pending.command_id,
+            );
+
+            self.emitter.send_order_event(OrderEventAny::Updated(event));
+        });
     }
 
     fn emit_order_modify_rejected(

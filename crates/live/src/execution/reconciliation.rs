@@ -576,7 +576,12 @@ fn targeted_fill_command(
     report: &OrderStatusReport,
     requires_authoritative_fills: bool,
 ) -> Option<GenerateFillReports> {
-    if !order_report_has_missing_fills(report, query.filled_qty, requires_authoritative_fills) {
+    if !order_report_needs_targeted_fills(
+        report,
+        query.filled_qty,
+        query.command.venue_order_id.is_none(),
+        requires_authoritative_fills,
+    ) {
         return None;
     }
 
@@ -656,6 +661,24 @@ pub(super) fn order_report_has_missing_fills(
                 report.order_status,
                 OrderStatus::Canceled | OrderStatus::Expired
             ))
+}
+
+/// Checks whether periodic or targeted reconciliation should fetch venue fills before reconciling
+/// `report`.
+///
+/// In addition to [`order_report_has_missing_fills`], an unindexed order that periodic recovery
+/// newly matches as `Filled` requests its venue trades first so real trade IDs are preserved
+/// whenever venue trades are available.
+pub(super) fn order_report_needs_targeted_fills(
+    report: &OrderStatusReport,
+    cached_filled_qty: Quantity,
+    is_unindexed_order: bool,
+    requires_authoritative_fills: bool,
+) -> bool {
+    order_report_has_missing_fills(report, cached_filled_qty, requires_authoritative_fills)
+        || (is_unindexed_order
+            && report.filled_qty > cached_filled_qty
+            && report.order_status == OrderStatus::Filled)
 }
 
 /// Builds an order report from fills sharing the same order and venue position.
@@ -2664,5 +2687,52 @@ pub(super) mod tests {
                 format!("{} {venue_order_id} {kind}", event.client_order_id())
             })
             .collect()
+    }
+
+    #[rstest]
+    fn test_order_report_needs_targeted_fills_for_unindexed_filled_order() {
+        let mut report = OrderStatusReport::new(
+            AccountId::from("SIM-001"),
+            InstrumentId::from("AUD/USD.SIM"),
+            Some(ClientOrderId::from("O-1")),
+            VenueOrderId::from("V-1"),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Filled,
+            Quantity::from(10),
+            Quantity::from(10),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            None,
+        );
+
+        assert!(order_report_needs_targeted_fills(
+            &report,
+            Quantity::from(0),
+            true,
+            false,
+        ));
+        assert!(!order_report_needs_targeted_fills(
+            &report,
+            Quantity::from(0),
+            false,
+            false,
+        ));
+        assert!(!order_report_needs_targeted_fills(
+            &report,
+            Quantity::from(10),
+            true,
+            false,
+        ));
+
+        report.order_status = OrderStatus::Accepted;
+        assert!(!order_report_needs_targeted_fills(
+            &report,
+            Quantity::from(0),
+            true,
+            false,
+        ));
     }
 }

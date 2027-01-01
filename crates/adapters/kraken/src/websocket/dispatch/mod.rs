@@ -73,12 +73,13 @@ use crate::{
 const DEDUP_CAPACITY: usize = 10_000;
 
 #[derive(Debug)]
-enum DeferredSpotExecution {
+pub(crate) enum DeferredSpotExecution {
     Close(Box<KrakenWsExecutionData>),
     Ambiguous(VecDeque<KrakenWsExecutionData>),
 }
 
-type DeferredSpotExecutions = FifoCacheMap<String, DeferredSpotExecution, DEDUP_CAPACITY>;
+pub(crate) type DeferredSpotExecutions =
+    FifoCacheMap<String, DeferredSpotExecution, DEDUP_CAPACITY>;
 
 /// A terminal open-orders removal whose fills have not all arrived yet.
 ///
@@ -160,6 +161,7 @@ pub(crate) struct SentPrices {
     pub(crate) price: Option<Price>,
     pub(crate) trigger_price: Option<Price>,
     trigger_price_is_absolute: bool,
+    pub(crate) stream_terms_version: u64,
 }
 
 /// A fill of an order restored at connect that dispatch sent the engine as a fill report during the
@@ -275,9 +277,15 @@ pub struct WsDispatchState {
     /// Client order IDs of tracked orders for which an `OrderAccepted` event
     /// has been emitted, including restored orders the cache holds as accepted.
     ///
-    /// Not bounded, since an accepted order's amendments dispatch as updates
-    /// only while it is marked. `cleanup_terminal` removes the order's entry.
+    /// Not bounded, since reconnect-snapshot restatements and dedup rely on it.
+    /// `cleanup_terminal` removes the order's entry.
     pub emitted_accepted: DashSet<ClientOrderId>,
+    /// Client order IDs bound to a venue order ID by a returned REST status report
+    /// (`generate_order_status_report(s)` / `generate_mass_status`) before `ExecutionManager`
+    /// has necessarily reconciled the report. Follow-up WS frames ensure acceptance through an
+    /// idempotent `OrderWithFills` report so already-reconciled `PartiallyFilled` / pending
+    /// orders are not regressed while deferred or filtered `Submitted` orders still accept.
+    rest_bound_unaccepted: DashSet<ClientOrderId>,
     /// Client order IDs of tracked orders for which an `OrderTriggered` event
     /// has been emitted, including restored orders the cache holds as
     /// triggered. Held as long as `emitted_accepted`.
@@ -323,12 +331,12 @@ pub struct WsDispatchState {
     /// issue #4051.
     ///
     /// Populated when a Spot frame's `cl_ord_id` names a pending submission,
-    /// by the REST reply to a submission, by `query_order` or startup mass
-    /// status recovering an open order, and for a restored order whose venue
-    /// order id the cache holds (keyed by venue `order_id`). Consulted before a
-    /// frame's `cl_ord_id`, so a venue order keeps the client order ID it is
-    /// bound to. Mirrors the `venue_client_map` used by the futures dispatch
-    /// path.
+    /// by the REST reply to a submission, by `query_order`, status recovery, or
+    /// startup mass status recovering an open order, and for a restored order
+    /// whose venue order id the cache holds (keyed by venue `order_id`).
+    /// Consulted before a frame's `cl_ord_id`, so a venue order keeps the
+    /// client order ID it is bound to. Mirrors the `venue_client_map` used by
+    /// the futures dispatch path.
     ///
     /// Moved to the record of closed orders when the stream reports the order
     /// closed, `query_order` retires a closed order, or the startup read
@@ -387,11 +395,11 @@ pub struct WsDispatchState {
     /// frames are reported from what they state.
     spot_order_shapes: Mutex<FifoCacheMap<String, SpotOrderShape, DEDUP_CAPACITY>>,
     /// Spot close frames without a symbol and executions of orders with ambiguous echoes, kept
-    /// until an acknowledgment or `query_order` binds the venue order ID.
+    /// until an acknowledgment, `query_order`, or status recovery binds the venue order ID.
     ///
-    /// Spot dispatch holds this lock through each frame, and REST replies or `query_order` hold it
-    /// while linking or retiring an order and replaying deferred frames, so each frame either
-    /// resolves through the link or is kept for it.
+    /// Spot dispatch holds this lock through each frame, and REST replies, `query_order`, and
+    /// status recovery hold it while linking or retiring an order and replaying deferred frames,
+    /// so each frame either resolves through the link or is kept for it.
     deferred_spot_executions: Mutex<DeferredSpotExecutions>,
     /// The client's startup read, open from connect until the client's startup mass status takes
     /// it, or a failed mass status or a trading command, which the trader sends only after startup
@@ -416,6 +424,7 @@ pub struct WsDispatchState {
     /// recorded for an ID survives reconnects, and a terminal frame removes it.
     /// Terminal REST reports also remove their entries.
     venue_order_types: DashMap<String, KrakenOrderType>,
+    stream_terms_version: AtomicU64,
     clearing: AtomicBool,
 }
 
@@ -435,6 +444,7 @@ impl Default for WsDispatchState {
         Self {
             order_identities: DashMap::new(),
             emitted_accepted: DashSet::default(),
+            rest_bound_unaccepted: DashSet::default(),
             emitted_triggered: DashSet::default(),
             filled_orders: DashSet::default(),
             rejected_orders: DashSet::default(),
@@ -454,6 +464,7 @@ impl Default for WsDispatchState {
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
             venue_order_types: DashMap::new(),
+            stream_terms_version: AtomicU64::new(0),
             clearing: AtomicBool::new(false),
         }
     }
@@ -616,15 +627,34 @@ impl WsDispatchState {
         self.restored_orders.clear();
     }
 
+    /// Runs `f` while holding the Spot deferred-execution lock so REST resolution, open-order
+    /// binding, close retirement, and stream dispatch stay atomic with respect to each other.
+    pub(crate) fn with_deferred_spot_executions<R>(
+        &self,
+        f: impl FnOnce(&mut DeferredSpotExecutions) -> R,
+    ) -> R {
+        let mut deferred = self.deferred_spot_executions.lock();
+        f(&mut deferred)
+    }
+
     /// Aligns the orders restored at connect with the client's startup read of the venue: an order
     /// the read reports closed leaves dispatch, since one that closed while the node was down gets
     /// no terminal frame.
     ///
     /// An open order keeps the terms the stream states: the open-orders snapshot asked for at
     /// connect restates them in stream order, which a read racing the stream cannot.
+    #[cfg(test)]
     pub(crate) fn align_restored_orders(&self, reports: &[OrderStatusReport]) {
-        let mut deferred = self.deferred_spot_executions.lock();
+        self.with_deferred_spot_executions(|deferred| {
+            self.align_restored_orders_locked(reports, deferred);
+        });
+    }
 
+    pub(crate) fn align_restored_orders_locked(
+        &self,
+        reports: &[OrderStatusReport],
+        deferred: &mut DeferredSpotExecutions,
+    ) {
         for report in reports.iter().filter(|r| r.order_status.is_closed()) {
             let venue_id = report.venue_order_id.as_str();
             let open_owner = self.lookup_open_order(venue_id);
@@ -658,12 +688,11 @@ impl WsDispatchState {
         }
     }
 
-    pub(crate) fn retire_spot_order_owners(
+    pub(crate) fn retire_spot_order_owners_locked(
         &self,
         closed_orders: impl Iterator<Item = (VenueOrderId, ClientOrderId)>,
+        deferred: &mut DeferredSpotExecutions,
     ) {
-        let mut deferred = self.deferred_spot_executions.lock();
-
         for (venue_order_id, client_order_id) in closed_orders {
             let venue_id = venue_order_id.as_str();
             let bound_here = self.lookup_order_client_id(venue_id) == Some(client_order_id)
@@ -703,10 +732,13 @@ impl WsDispatchState {
     ///
     /// Revalidates ownership in both directions: the venue order must not belong to another local
     /// order or already be closed (except a reclaimable deferred external close), and an inferred
-    /// `client_order_id` must still be unbound (or already bound to this exact `order_id`).
+    /// `client_order_id` must still be unbound (or already bound to this exact `order_id`) with no
+    /// competing pending submission sharing its shortened `cl_ord_id`.
     fn can_emit_queried_order(
         &self,
         order_id: &str,
+        instrument_id: InstrumentId,
+        order_side: Option<OrderSide>,
         owner: QueriedOrderOwner,
         deferred: &DeferredSpotExecutions,
     ) -> bool {
@@ -760,11 +792,91 @@ impl WsDispatchState {
                     {
                         return false;
                     }
+
+                    if self.has_competing_pending_submission(cid, instrument_id, order_side) {
+                        return false;
+                    }
                 }
 
                 true
             }
         }
+    }
+
+    pub(crate) fn pending_submission_ids(&self) -> Vec<ClientOrderId> {
+        self.pending_submissions
+            .iter()
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
+    /// Retires a pending submission that the engine cache has already closed (for example after
+    /// periodic full-history reconciliation or local rejection), preventing stale entries from
+    /// leaking in `pending_submissions` and blocking later orders sharing a shortened `cl_ord_id`.
+    pub(crate) fn retire_closed_pending_submission_locked(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: Option<VenueOrderId>,
+        status: OrderStatus,
+        deferred: &mut DeferredSpotExecutions,
+    ) {
+        if !self.is_pending_submission(&client_order_id) {
+            return;
+        }
+
+        if let Some(venue_order_id) = venue_order_id {
+            let venue_id = venue_order_id.as_str();
+            let key = venue_order_id.to_string();
+            deferred.remove(&key);
+            self.closed_orders
+                .lock()
+                .insert(key, SpotOrderOwner::Local(client_order_id));
+            self.order_client_id_cache.remove(venue_id);
+            self.forget_order_symbol(venue_id);
+            self.forget_spot_order_shape(venue_id);
+            self.forget_venue_order_type(venue_id);
+        }
+
+        if status == OrderStatus::Filled {
+            self.insert_filled(client_order_id);
+        } else if status == OrderStatus::Rejected {
+            self.evict_if_full(&self.rejected_orders);
+            self.rejected_orders.insert(client_order_id);
+        }
+
+        self.cleanup_terminal(&client_order_id);
+    }
+
+    pub(crate) fn has_unseen_competing_pending_submission(
+        &self,
+        echo: &str,
+        instrument_id: InstrumentId,
+        order_side: Option<OrderSide>,
+        is_known: impl Fn(ClientOrderId) -> bool,
+    ) -> bool {
+        let others: Vec<ClientOrderId> = self
+            .pending_submissions_for_echo(echo)
+            .filter(|other| !is_known(*other))
+            .collect();
+
+        others.into_iter().any(|other| {
+            self.order_identities.get(&other).is_none_or(|identity| {
+                identity.instrument_id == instrument_id
+                    && order_side.is_none_or(|side| identity.order_side == side)
+            })
+        })
+    }
+
+    fn has_competing_pending_submission(
+        &self,
+        client_order_id: ClientOrderId,
+        instrument_id: InstrumentId,
+        order_side: Option<OrderSide>,
+    ) -> bool {
+        let echo = truncate_cl_ord_id(&client_order_id);
+        self.has_unseen_competing_pending_submission(&echo, instrument_id, order_side, |other| {
+            other == client_order_id
+        })
     }
 
     fn has_open_order_for_client(&self, client_order_id: ClientOrderId) -> bool {
@@ -809,35 +921,38 @@ impl WsDispatchState {
         }
     }
 
-    /// Returns whether `order_id` is already claimed by a local order in dispatch in a way that
-    /// excludes matching it to a pending submission candidate.
+    /// Returns whether `order_id` is already claimed by a local order or non-reclaimable external
+    /// close in dispatch in a way that excludes matching it to a pending submission candidate.
     ///
     /// Allows a venue order that was bound to `candidate_id` while a spawned `query_order` was in
-    /// flight, and leaves `SpotOrderOwner::External` or unseen venue orders eligible.
+    /// flight, and leaves open external, reclaimable deferred close, or unseen venue orders eligible.
     pub(crate) fn is_venue_order_excluded_for_candidate(
         &self,
         order_id: &str,
         candidate_id: ClientOrderId,
         candidate_generation: Option<u64>,
+        deferred: &DeferredSpotExecutions,
     ) -> bool {
-        let Some((dispatch_owner, is_closed)) = self.local_venue_order_owner(order_id) else {
-            return false;
-        };
+        if let Some((dispatch_owner, is_closed)) = self.local_venue_order_owner(order_id) {
+            if dispatch_owner != candidate_id || candidate_generation.is_none() {
+                return true;
+            }
 
-        if dispatch_owner != candidate_id || candidate_generation.is_none() {
-            return true;
+            if self.is_pending_submission(&dispatch_owner) || self.is_rejected(&dispatch_owner) {
+                return true;
+            }
+
+            return is_closed
+                && (self.has_open_order_for_client(dispatch_owner)
+                    || self
+                        .unique_closed_venue_order_id_for_client(dispatch_owner)
+                        .as_deref()
+                        != Some(order_id));
         }
 
-        if self.is_pending_submission(&dispatch_owner) || self.is_rejected(&dispatch_owner) {
-            return true;
-        }
-
-        is_closed
-            && (self.has_open_order_for_client(dispatch_owner)
-                || self
-                    .unique_closed_venue_order_id_for_client(dispatch_owner)
-                    .as_deref()
-                    != Some(order_id))
+        self.lookup_closed_order(order_id) == Some(SpotOrderOwner::External)
+            && !self.is_restored(&candidate_id)
+            && deferred.get(&order_id.to_string()).is_none()
     }
 
     /// Returns the local client order ID that dispatch authoritatively links to `order_id`,
@@ -851,7 +966,10 @@ impl WsDispatchState {
             return None;
         };
 
-        if self.is_pending_submission(&cid) || self.has_open_order_for_client(cid) {
+        if self.is_pending_submission(&cid)
+            || self.is_rejected(&cid)
+            || self.has_open_order_for_client(cid)
+        {
             return None;
         }
 
@@ -876,7 +994,7 @@ impl WsDispatchState {
             return VenueOrderId::new_checked(&vid).ok();
         }
 
-        if self.is_pending_submission(&client_order_id) {
+        if self.is_pending_submission(&client_order_id) || self.is_rejected(&client_order_id) {
             return None;
         }
 
@@ -910,16 +1028,19 @@ impl WsDispatchState {
     ///
     /// Returns `Ok(false)` without emitting if ownership has changed or the venue order is
     /// already closed (except a reclaimable deferred external close).
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn emit_and_retire_queried_closed_order(
         &self,
         order_id: &str,
+        instrument_id: InstrumentId,
+        order_side: Option<OrderSide>,
         owner: QueriedOrderOwner,
         is_filled: bool,
         trade_ids: &[TradeId],
         emit: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         let mut deferred = self.deferred_spot_executions.lock();
-        if !self.can_emit_queried_order(order_id, owner, &deferred) {
+        if !self.can_emit_queried_order(order_id, instrument_id, order_side, owner, &deferred) {
             return Ok(false);
         }
 
@@ -1023,7 +1144,23 @@ impl WsDispatchState {
     /// which allowed concurrent emitters to both observe `false` from
     /// `contains` and then both insert + emit duplicate `OrderAccepted` events.
     pub fn insert_accepted(&self, cid: ClientOrderId) -> bool {
+        self.rest_bound_unaccepted.remove(&cid);
         self.emitted_accepted.insert(cid)
+    }
+
+    /// Marks an order that was bound to a venue order ID by a returned REST status report before
+    /// reconciliation has necessarily applied that report.
+    pub(crate) fn mark_rest_bound_unaccepted(&self, cid: ClientOrderId) {
+        if !self.emitted_accepted.contains(&cid) {
+            self.evict_if_full(&self.rest_bound_unaccepted);
+            self.rest_bound_unaccepted.insert(cid);
+        }
+    }
+
+    /// Returns whether the order was bound by a returned REST status report and has not yet been
+    /// confirmed as accepted in dispatch.
+    pub(crate) fn is_rest_bound_unaccepted(&self, cid: &ClientOrderId) -> bool {
+        self.rest_bound_unaccepted.contains(cid)
     }
 
     /// Atomically marks an `OrderTriggered` event as emitted for this order, returning whether it
@@ -1353,6 +1490,7 @@ impl WsDispatchState {
     pub fn cleanup_terminal(&self, client_order_id: &ClientOrderId) {
         self.order_identities.remove(client_order_id);
         self.emitted_accepted.remove(client_order_id);
+        self.rest_bound_unaccepted.remove(client_order_id);
         self.emitted_triggered.remove(client_order_id);
         self.order_filled_qty.remove(client_order_id);
         self.delta_snapshots.remove(client_order_id);
@@ -1514,6 +1652,45 @@ impl WsDispatchState {
             sent.trigger_price = Some(trigger_price);
             sent.trigger_price_is_absolute = true;
         }
+    }
+
+    /// Returns the monotonic version of stream-confirmed non-fill order terms.
+    pub(crate) fn stream_terms_version(&self) -> u64 {
+        self.stream_terms_version.load(Ordering::Acquire)
+    }
+
+    /// Advances and returns the monotonic version of stream-confirmed non-fill order terms.
+    pub(crate) fn next_stream_terms_version(&self) -> u64 {
+        self.stream_terms_version.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Records prices confirmed by a stream amendment or restatement so stale open-order REST
+    /// reads that started before this update preserve the stream-confirmed terms.
+    pub(crate) fn record_stream_terms(
+        &self,
+        client_order_id: ClientOrderId,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) {
+        let version = self.next_stream_terms_version();
+        self.record_stream_terms_at_version(client_order_id, price, trigger_price, version);
+    }
+
+    /// Records stream-confirmed prices at a previously captured stream-terms version.
+    pub(crate) fn record_stream_terms_at_version(
+        &self,
+        client_order_id: ClientOrderId,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        version: u64,
+    ) {
+        let mut sent = self.sent_prices.entry(client_order_id).or_default();
+        sent.price = price.or(sent.price);
+        if let Some(trigger_price) = trigger_price {
+            sent.trigger_price = Some(trigger_price);
+            sent.trigger_price_is_absolute = true;
+        }
+        sent.stream_terms_version = sent.stream_terms_version.max(version);
     }
 
     /// Records Kraken's trigger price units while retaining the last price sent to the engine.
@@ -2096,6 +2273,7 @@ mod tests {
                 price: Some(Price::from("26599.9")),
                 trigger_price: None,
                 trigger_price_is_absolute: false,
+                stream_terms_version: 0,
             }),
         );
         assert!(
@@ -2464,8 +2642,12 @@ mod tests {
                 quantity: Quantity::from("1.0"),
             },
         );
-        state
-            .retire_spot_order_owners(std::iter::once((VenueOrderId::from("O-VENUE-CLOSED"), cid)));
+        state.with_deferred_spot_executions(|deferred| {
+            state.retire_spot_order_owners_locked(
+                std::iter::once((VenueOrderId::from("O-VENUE-CLOSED"), cid)),
+                deferred,
+            );
+        });
 
         assert!(!state.is_pending_submission(&cid));
         assert!(state.lookup_identity(&cid).is_none());
@@ -2493,6 +2675,8 @@ mod tests {
         let result = state
             .emit_and_retire_queried_closed_order(
                 "O-LOCAL-VENUE",
+                InstrumentId::from("BTC/USDT.KRAKEN"),
+                Some(OrderSide::Buy),
                 QueriedOrderOwner::External,
                 true,
                 &[TradeId::new("T-LOCAL-1")],
@@ -2521,6 +2705,8 @@ mod tests {
         let emitted = state
             .emit_and_retire_queried_closed_order(
                 "O-EXT-OPEN",
+                InstrumentId::from("BTC/USDT.KRAKEN"),
+                Some(OrderSide::Buy),
                 QueriedOrderOwner::External,
                 false,
                 &[],
@@ -2560,6 +2746,8 @@ mod tests {
         let result = state
             .emit_and_retire_queried_closed_order(
                 "O-OLDER-CANCELED",
+                InstrumentId::from("BTC/USDT.KRAKEN"),
+                Some(OrderSide::Buy),
                 QueriedOrderOwner::Inferred {
                     client_order_id: cid,
                     pending_generation,
@@ -2623,6 +2811,8 @@ mod tests {
         let result = state
             .emit_and_retire_queried_closed_order(
                 "O-EXT-CLOSED",
+                InstrumentId::from("BTC/USDT.KRAKEN"),
+                Some(OrderSide::Buy),
                 owner,
                 true,
                 &[TradeId::new("T-EXT-1")],
@@ -2669,6 +2859,8 @@ mod tests {
             state
                 .emit_and_retire_queried_closed_order(
                     "O-CLOSED",
+                    InstrumentId::from("BTC/USDT.KRAKEN"),
+                    Some(OrderSide::Buy),
                     QueriedOrderOwner::Inferred {
                         client_order_id: cid,
                         pending_generation,
@@ -2790,5 +2982,84 @@ mod tests {
         );
         assert!(!state.is_pending_submission(&accepted_cid));
         assert!(state.is_restored(&accepted_cid));
+    }
+
+    #[rstest]
+    fn test_can_emit_queried_order_rejects_competing_pending_submission_sharing_echo() {
+        let state = WsDispatchState::new();
+        let btc = InstrumentId::from("BTC/USDT.KRAKEN");
+        let eth = InstrumentId::from("ETH/USDT.KRAKEN");
+        let cid1 = ClientOrderId::new("STRAT-A-O26022700232100400");
+        let cid2_same = ClientOrderId::new("STRAT-B-O26022700232100400");
+        let cid2_other_side = ClientOrderId::new("STRAT-C-O26022700232100400");
+        let cid2_other_inst = ClientOrderId::new("STRAT-D-O26022700232100400");
+        let cid2_untracked = ClientOrderId::new("STRAT-E-O26022700232100400");
+        assert_eq!(truncate_cl_ord_id(&cid1), truncate_cl_ord_id(&cid2_same));
+        assert_eq!(
+            truncate_cl_ord_id(&cid1),
+            truncate_cl_ord_id(&cid2_other_side)
+        );
+        assert_eq!(
+            truncate_cl_ord_id(&cid1),
+            truncate_cl_ord_id(&cid2_other_inst)
+        );
+        assert_eq!(
+            truncate_cl_ord_id(&cid1),
+            truncate_cl_ord_id(&cid2_untracked)
+        );
+
+        let register = |cid: ClientOrderId, instrument_id: InstrumentId, order_side: OrderSide| {
+            state.register_identity(
+                cid,
+                OrderIdentity {
+                    strategy_id: StrategyId::new("S-001"),
+                    instrument_id,
+                    order_side,
+                    order_type: OrderType::Limit,
+                    quantity: Quantity::from("1.0"),
+                },
+            );
+        };
+        register(cid1, btc, OrderSide::Buy);
+        let owner1 = QueriedOrderOwner::Inferred {
+            client_order_id: cid1,
+            pending_generation: state.pending_submission_generation(&cid1),
+        };
+
+        // Non-matching instrument or side sharing the echo does not block cid1
+        register(cid2_other_side, btc, OrderSide::Sell);
+        register(cid2_other_inst, eth, OrderSide::Buy);
+        assert!(state.with_deferred_spot_executions(|deferred| {
+            state.can_emit_queried_order("O-V2", btc, Some(OrderSide::Buy), owner1, deferred)
+        }));
+
+        // A competing pending submission on the same instrument and side blocks emission
+        register(cid2_same, btc, OrderSide::Buy);
+        let mut emitted = false;
+        let result = state
+            .emit_and_retire_queried_closed_order(
+                "O-V2",
+                btc,
+                Some(OrderSide::Buy),
+                owner1,
+                false,
+                &[],
+                || {
+                    emitted = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!result);
+        assert!(!emitted);
+        assert!(state.is_pending_submission(&cid1));
+        assert_eq!(state.lookup_closed_order("O-V2"), None);
+
+        // Removing cid2_same and adding an untracked quote-qty pending submission also blocks cid1
+        state.cleanup_terminal(&cid2_same);
+        state.record_pending_submission(cid2_untracked);
+        assert!(!state.with_deferred_spot_executions(|deferred| {
+            state.can_emit_queried_order("O-V2", btc, Some(OrderSide::Buy), owner1, deferred)
+        }));
     }
 }

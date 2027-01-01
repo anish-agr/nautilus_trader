@@ -523,8 +523,65 @@ impl RetainedOrderFields {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn order_qty(&self) -> Option<Decimal> {
         self.order_qty
+    }
+
+    pub(crate) fn terms_snapshot(&self) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
+        (self.order_qty, self.limit_price, self.triggers.price)
+    }
+
+    /// Overlays stream-stated non-fill terms onto an open REST [`OrderStatusReport`] so a stale
+    /// REST response does not revert confirmed stream amendments.
+    pub(crate) fn overlay_terms_onto_report(&self, report: &mut OrderStatusReport) {
+        if let Some(order_qty) = self.order_qty
+            && let Ok(qty) = Quantity::from_decimal_dp(order_qty, report.quantity.precision)
+        {
+            if qty < report.filled_qty {
+                return;
+            }
+
+            if qty.is_positive() {
+                report.quantity = qty;
+            }
+        }
+
+        let is_trailing = matches!(
+            self.order_type,
+            Some(KrakenOrderType::TrailingStop | KrakenOrderType::TrailingStopLimit)
+        );
+
+        if !is_trailing
+            && let Some(limit_price) = self.limit_price
+            && matches!(
+                report.order_type,
+                OrderType::Limit
+                    | OrderType::MarketToLimit
+                    | OrderType::StopLimit
+                    | OrderType::LimitIfTouched
+            )
+            && let Some(existing_px) = report.price
+            && let Ok(px) = Price::from_decimal_dp(limit_price, existing_px.precision)
+        {
+            report.price = Some(px);
+        }
+
+        if !is_trailing
+            && self.triggers.price_type.as_deref() == Some("static")
+            && let Some(trigger_price) = self.triggers.price.filter(|p| *p > Decimal::ZERO)
+            && matches!(
+                report.order_type,
+                OrderType::StopMarket
+                    | OrderType::MarketIfTouched
+                    | OrderType::StopLimit
+                    | OrderType::LimitIfTouched
+            )
+            && let Some(existing_px) = report.trigger_price
+            && let Ok(px) = Price::from_decimal_dp(trigger_price, existing_px.precision)
+        {
+            report.trigger_price = Some(px);
+        }
     }
 
     pub(crate) fn filled_qty(&self) -> Decimal {
