@@ -3,9 +3,10 @@
 These tutorials give step-by-step instructions for NautilusTrader features and workflows.
 
 :::info
-Most Python tutorials are Jupytext percent-format files in the docs
-[tutorials directory](https://github.com/nautechsystems/nautilus_trader/tree/develop/docs/tutorials).
-You can run these files directly as scripts or open them as notebooks with Jupytext.
+The [tutorials directory](https://github.com/nautechsystems/nautilus_trader/tree/develop/docs/tutorials)
+includes Python backtests in Jupytext percent format. Run them as scripts or open them as notebooks
+with Jupytext.
+[Match the examples to your build](../getting_started/installation.md#match-examples-to-your-build).
 Rust tutorials use the commands shown on their pages.
 :::
 
@@ -43,6 +44,7 @@ If you are new to NautilusTrader, complete these tutorials in order:
 | [Backtest with Polymarket Order Book Data (FinFeed)](backtest_orderbook_finfeed)            | Order book imbalance on Bitcoin No shares.       | Rust, Python | FinFeed historical key    |
 | [Replay Kalshi NFL Trades (FinFeed)](backtest_kalshi_nfl_finfeed.md)                        | EMA crossover signals on NFL trades.             | Python       | FinFeed historical key    |
 | [Model Market Impact with Measured Data (Aperiodic)](backtest_measured_impact_aperiodic.md) | Size-dependent fills on the TSLAUSDT perpetual.  | Python       | Aperiodic key (Free plan) |
+| [Detect NVDA News Bursts (GridNews)](nvda_news_burst_gridnews.md)                           | News bursts and price moves, then live.          | Python       | GridNews key              |
 | [Book Imbalance Backtest (Betfair)](backtest_book_imbalance_betfair)                        | Book imbalance strategy on Betfair L2 data.      | Rust         | Sample or user-provided   |
 
 ## Data workflows
@@ -60,7 +62,7 @@ For task-oriented data recipes, see the [how-to guides](../how_to/):
 | :------------------------------------------------------------------------------------------------- | :--------------------------------------------------- | :----------- | :------------------ |
 | [Mean Reversion with Proxy FX Data (AX Exchange)](fx_mean_reversion_ax)                            | Bollinger Band mean reversion on EURUSD-PERP.        | Python       | TrueFX proxy        |
 | [Gold Perpetual Book Imbalance with Proxy Futures Data (AX Exchange)](gold_book_imbalance_ax)      | Order book imbalance on XAU-PERP.                    | Python       | Databento API key   |
-| [On-Chain Grid Market Making with Short-Term Orders (dYdX)](grid_market_maker_dydx)                | Grid MM on dYdX v4 perpetuals.                       | Rust         | Live API            |
+| [On-Chain Grid Market Making with Short-Term Orders (dYdX)](grid_market_maker_dydx)                | dYdX v4 grid. Mainnet orders by default.             | Rust         | Funded account      |
 | [Composite Market Making on Lighter RWA with Databento US Equities NVDA](lighter_rwa_composite_mm) | Signal-skewed MM on NVDA-PERP.                       | Rust, Python | Databento + Lighter |
 | [Hurst/VPIN Directional Strategy (Kraken Futures)](hurst_vpin_kraken)                              | Regime-filtered informed-flow strategy on PF_XBTUSD. | Rust         | Tardis.dev          |
 

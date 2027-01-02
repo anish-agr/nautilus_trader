@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1058,10 +1058,9 @@ impl NautilusKernel {
     /// Returns an error if a managed stop misses the deadline, a component fails to stop,
     /// state collection fails, the backing reports a DeFi currency integrity error, or the
     /// streaming writer fails to flush.
-    #[allow(unknown_lints)]
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "keeps the public async kernel API shape stable"
     )]
     pub async fn finalize_stop(&mut self) -> anyhow::Result<()> {

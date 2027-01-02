@@ -22,6 +22,8 @@ standard for correctness, reliability, testing, clarity, and maintainability.**
   issues instead of fixing them, and avoid drive-by refactors, renames, and abstractions
   unrelated to the contribution.
 - Match the existing style and use established functions, types, names, and dependencies.
+- When naming domain concepts in code or docs, check the [Glossary](docs/concepts/glossary.md).
+  For recurring adapter fields, use the [adapter state naming conventions](docs/developer_guide/adapters.md#common-state-names).
 
 ### Correctness
 
@@ -34,6 +36,17 @@ standard for correctness, reliability, testing, clarity, and maintainability.**
 
 ### Tests
 
+- Follow nearby test patterns and reuse existing fixtures where they fit. Identify the
+  [failure each new test catches](docs/developer_guide/testing.md#high-value-tests). Extend or
+  parametrize existing tests to avoid duplicate coverage.
+- Avoid bare sleeps. [Wait for asynchronous effects](docs/developer_guide/testing.md#waiting-for-asynchronous-effects)
+  on a channel, event, future, or task handle. If no suitable signal exists, use bounded polling.
+  Use `wait_until` in synchronous Rust tests, `wait_until_async` in async Rust tests with
+  `nautilus-common/live` enabled, and `eventually` in async Python tests.
+- Use controllable clocks or short configured intervals for timers, retries, and expiry. Avoid
+  assertions on elapsed wall time. Sleep for a fixed duration only when the interval itself is under test.
+- Fix intermittent failures at their source. Do not mask them with longer sleeps, weaker assertions,
+  or test retries.
 - Do not add test-only behavior, branches, attributes, or interfaces to production code.
 - Do not weaken, remove, bypass, or rewrite tests or required behavior merely to obtain a passing
   result. Fix the underlying problem and preserve the behavior the tests are intended to protect.
